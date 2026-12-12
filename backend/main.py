@@ -20,7 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import events, llm, pipeline, store
+from pydantic import BaseModel
+
+from . import advisor, events, live, llm, pipeline, search, store
 from .config import DATASETS, ROOT
 from .sentinel import DETECTOR_INFO
 
@@ -84,6 +86,12 @@ def topology():
     return {**pipeline.TOPOLOGY, "detectors": DETECTOR_INFO}
 
 
+@app.get("/api/usage")
+def usage_summary():
+    from . import usage
+    return usage.summary()
+
+
 @app.get("/api/audit")
 def audit(limit: int = Query(500, le=5000)):
     return {"events": events.history(limit), "chain": events.verify_chain()}
@@ -133,6 +141,90 @@ async def stop(ds: str):
     return RUNS[ds]
 
 
+class ReviewIn(BaseModel):
+    approve: bool
+    note: str | None = None
+
+
+@app.get("/api/datasets/{ds}/review")
+def review_state(ds: str):
+    _ds(ds)
+    return {"pending": pipeline.PENDING.get(ds), "advice": advisor.load(ds)}
+
+
+@app.post("/api/datasets/{ds}/review")
+def review(ds: str, body: ReviewIn):
+    """The human gate: approve the recommended actions, or reject them with a note."""
+    _ds(ds)
+    if not body.approve and not (body.note or "").strip():
+        raise HTTPException(422, "Say why you reject, so the Advisor can rethink")
+    try:
+        return pipeline.submit_review(ds, body.approve, (body.note or "").strip()[:500] or None)
+    except KeyError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/datasets/{ds}/forecast")
+def forecast(ds: str):
+    return store.forecast(_ds(ds)) or {}
+
+
+@app.get("/api/datasets/{ds}/advice")
+def advice(ds: str):
+    return advisor.load(_ds(ds)) or {}
+
+
+# ---------------------------------------------------------------- live detection replay
+
+@app.get("/api/datasets/{ds}/live")
+def live_status(ds: str):
+    return {**live.status(_ds(ds)), "marks": live.marks(ds)}
+
+
+@app.post("/api/datasets/{ds}/live/start")
+async def live_start(ds: str, start: int = 0, speed: float = Query(8.0, ge=0.5, le=60)):
+    _ds(ds)
+    if not store.status(ds)["analyzed"]:
+        raise HTTPException(409, "Run the agents on this dataset once first")
+    return live.start(ds, start, speed)
+
+
+@app.post("/api/datasets/{ds}/live/stop")
+def live_stop(ds: str):
+    return live.stop(_ds(ds))
+
+
+@app.post("/api/datasets/{ds}/live/speed")
+def live_speed(ds: str, speed: float = Query(..., ge=0.5, le=60)):
+    return live.set_speed(_ds(ds), speed)
+
+
+@app.get("/api/datasets/{ds}/live/report")
+def live_report(ds: str):
+    r = live.report(_ds(ds))
+    if r is None:
+        raise HTTPException(404, "No live replay yet: start live detection first")
+    return r
+
+
+@app.get("/api/datasets/{ds}/live/export")
+def live_export(ds: str, kind: str = Query("windows", pattern="^(windows|alerts)$")):
+    text = live.export_csv(_ds(ds), kind)
+    if text is None:
+        raise HTTPException(404, "No live replay yet: start live detection first")
+    from fastapi.responses import Response
+    return Response(text, media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{ds}_live_{kind}.csv"'})
+
+
+@app.get("/api/datasets/{ds}/live/alerts/{aid}")
+def live_alert(ds: str, aid: str):
+    a = live.alert(_ds(ds), aid)
+    if not a:
+        raise HTTPException(404, f"No live alert {aid} in the current replay")
+    return a
+
+
 @app.get("/api/datasets/{ds}")
 def dataset(ds: str):
     return {**store.status(_ds(ds)), "run": RUNS.get(ds)}
@@ -174,12 +266,36 @@ def anomaly(ds: str, aid: str):
     a = store.anomaly(_ds(ds), aid)
     if not a:
         raise HTTPException(404, f"No anomaly {aid}")
-    return {**a, "lines": store.anomaly_lines(ds, aid)}
+    return store.anomaly_detail(ds, a)
 
 
 @app.get("/api/datasets/{ds}/incidents")
 def incidents(ds: str, limit: int = Query(200, le=2000)):
     return store.incidents(_ds(ds), limit)
+
+
+@app.get("/api/datasets/{ds}/incidents/{iid}")
+def incident(ds: str, iid: str):
+    inc = store.incident_detail(_ds(ds), iid)
+    if not inc:
+        raise HTTPException(404, f"No incident {iid}")
+    return inc
+
+
+@app.get("/api/datasets/{ds}/templates/{tid}")
+def template(ds: str, tid: int):
+    t = store.template_detail(_ds(ds), tid)
+    if not t:
+        raise HTTPException(404, f"No template T{tid}")
+    return t
+
+
+@app.get("/api/datasets/{ds}/metrics/{mid}")
+def metric(ds: str, mid: str):
+    m = store.metric_detail(_ds(ds), mid)
+    if not m:
+        raise HTTPException(404, f"No metric {mid}")
+    return m
 
 
 @app.get("/api/datasets/{ds}/evaluation")
@@ -195,6 +311,14 @@ def brief(ds: str):
 @app.get("/api/datasets/{ds}/terrain")
 def terrain(ds: str, cols: int = Query(72, ge=12, le=200), rows: int = Query(8, ge=2, le=14)):
     return store.terrain(_ds(ds), cols, rows)
+
+
+@app.get("/api/datasets/{ds}/log")
+def log(ds: str, at: str | None = None, after: int | None = None, before: int | None = None,
+        level: str | None = None, component: str | None = None, q: str | None = None,
+        limit: int = Query(200, le=500)):
+    return {**store.log_page(_ds(ds), at, after, before, level, component, q, limit),
+            "components": store.components_list(ds)}
 
 
 @app.get("/api/datasets/{ds}/lines")
@@ -225,6 +349,18 @@ async def ws(socket: WebSocket):
         pass
     finally:
         events.unsubscribe(q)
+
+
+class Question(BaseModel):
+    question: str
+
+
+@app.post("/api/datasets/{ds}/ask")
+async def ask(ds: str, q: Question):
+    try:
+        return await search.ask(_ds(ds), q.question)
+    except llm.LLMError as e:
+        raise HTTPException(503, str(e))
 
 
 # ---------------------------------------------------------------- built frontend (optional)
